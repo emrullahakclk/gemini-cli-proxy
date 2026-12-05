@@ -1,7 +1,7 @@
 import * as OpenAI from "../types/openai.js";
 import * as Gemini from "../types/gemini.js";
-import { DEFAULT_TEMPERATURE } from "../utils/constant.js";
-import { mapModelToGemini, mapJsonSchemaToGemini } from "./mapper.js";
+import {DEFAULT_TEMPERATURE} from "../utils/constant.js";
+import {mapModelToGemini, mapJsonSchemaToGemini} from "./mapper.js";
 
 export const mapOpenAIChatCompletionRequestToGemini = (
     project: string,
@@ -22,8 +22,8 @@ export const mapOpenAIChatCompletionRequestToGemini = (
         geminiRequest.systemInstruction = mapSystemInstruction(messages);
     }
 
-    // Special handling for gemini-3-pro-preview
-    if (model === "gemini-3-pro-preview") {
+    // Special handling for Gemini 3 Pro variants
+    if (model === "gemini-3-pro-preview" || model === "gemini-3.1-pro-preview" || model === "gemini-3.0-pro" || model === "gemini-3.1-pro") {
         geminiRequest.generationConfig = {
             ...geminiRequest.generationConfig,
             thinkingConfig: {
@@ -33,7 +33,7 @@ export const mapOpenAIChatCompletionRequestToGemini = (
         };
     }
     if (request.tools) {
-        geminiRequest.tools = [{ functionDeclarations: request.tools?.map((tool) => convertOpenAIFunctionToGemini(tool.function)) }];
+        geminiRequest.tools = [{functionDeclarations: request.tools?.map((tool) => convertOpenAIFunctionToGemini(tool.function))}];
     }
     if (request.tool_choice) {
         geminiRequest.toolConfig = mapToolChoiceToToolConfig(request.tool_choice);
@@ -47,6 +47,7 @@ export const mapOpenAIChatCompletionRequestToGemini = (
 
     return {
         model,
+        sourceModel: request.model,
         project,
         request: geminiRequest,
     };
@@ -96,57 +97,44 @@ const mapToolChoiceToToolConfig = (toolChoice?: OpenAI.ToolChoice): Gemini.ToolC
         mode = "ANY";
         allowedFunctionNames = [toolChoice.function.name];
     }
-    return { functionCallingConfig: { mode, allowedFunctionNames } };
+    return {functionCallingConfig: {mode, allowedFunctionNames}};
 };
 
 const isSystemMessage = (message: OpenAI.ChatMessage): boolean => message.role === "system" || message.role === "developer";
 
-const mapOpenAIMessageToGeminiFormat = (msg: OpenAI.ChatMessage, prevMsg?: OpenAI.ChatMessage): Gemini.ChatMessage => {
+const SYNTHETIC_THOUGHT_SIGNATURE = "skip_thought_signature_validator";
+
+const mapOpenAIMessageToGeminiFormat = (msg: OpenAI.ChatMessage): Gemini.ChatMessage => {
     const role = msg.role === "assistant" ? "model" : "user";
-
-    if (msg.role === "tool") {
-
-        const originalToolCall = prevMsg?.tool_calls?.find(
-            (tc: OpenAI.ToolCall) => tc.id === msg.tool_call_id
-        );
-
-        return {
-            role: "user",
-            parts: [{
-                functionResponse: {
-                    name: originalToolCall?.function.name ?? "unknown",
-                    response: {
-                        result: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content)
-                    }
-                }
-            }]
-        };
-    }
 
     if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
         const parts: Gemini.Part[] = [];
         if (typeof msg.content === "string" && msg.content.trim()) {
-            parts.push({ text: msg.content });
+            parts.push({text: msg.content});
         }
 
         for (const toolCall of msg.tool_calls) {
             if (toolCall.type === "function") {
+                const signature = toolCall._thoughtSignature || SYNTHETIC_THOUGHT_SIGNATURE;
                 parts.push({
                     functionCall: {
+                        id: toolCall.id,
                         name: toolCall.function.name,
                         args: JSON.parse(toolCall.function.arguments)
-                    }
+                    },
+                    thoughtSignature: signature,
+                    thought_signature: signature
                 });
             }
         }
 
-        return { role: "model", parts };
+        return {role: "model", parts};
     }
 
     if (typeof msg.content === "string") {
         return {
             role,
-            parts: [{ text: msg.content }]
+            parts: [{text: msg.content}]
         };
     }
 
@@ -162,35 +150,68 @@ const mapOpenAIMessageToGeminiFormat = (msg: OpenAI.ChatMessage, prevMsg?: OpenA
                 if (!text.endsWith("\n")) {
                     text += "\n";
                 }
-                parts.push({ text });
+                parts.push({text});
             } else if (content.type === "image_url" && content.image_url) {
                 const imageUrl = content.image_url.url;
                 const match = imageUrl.match(/^data:(image\/.+);base64,(.+)$/);
                 if (match) {
                     parts.push({
-                        inlineData: { mimeType: match[1], data: match[2] },
+                        inlineData: {mimeType: match[1], data: match[2]},
                     });
                 }
             }
         }
 
-        return { role, parts };
+        return {role, parts};
     }
 
     // Fallback for unexpected content format
     return {
         role,
-        parts: [{ text: String(msg.content) }]
+        parts: [{text: String(msg.content)}]
     };
 };
 
 const mapOpenAIMessagesToGeminiFormat = (messages: OpenAI.ChatMessage[]): Gemini.ChatMessage[] => {
     const geminiMessages: Gemini.ChatMessage[] = [];
-    let prevMessage: OpenAI.ChatMessage | undefined = undefined;
-    for (const message of messages) {
-        geminiMessages.push(mapOpenAIMessageToGeminiFormat(message, prevMessage));
-        prevMessage = message;
+    
+    let currentToolParts: Gemini.Part[] = [];
+
+    for (let i = 0; i < messages.length; i++) {
+        const msg = messages[i];
+
+        if (msg.role === "tool") {
+            let originalToolCall: OpenAI.ToolCall | undefined;
+            for (let j = i - 1; j >= 0; j--) {
+                if (messages[j].role === "assistant" && messages[j].tool_calls) {
+                    originalToolCall = messages[j].tool_calls?.find((tc: OpenAI.ToolCall) => tc.id === msg.tool_call_id);
+                    if (originalToolCall) break;
+                }
+            }
+
+            currentToolParts.push({
+                functionResponse: {
+                    id: msg.tool_call_id,
+                    name: originalToolCall?.function.name ?? "unknown",
+                    response: {
+                        result: typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content)
+                    }
+                }
+            });
+
+            const nextMsg = messages[i + 1];
+            if (!nextMsg || nextMsg.role !== "tool") {
+                geminiMessages.push({
+                    role: "user",
+                    parts: currentToolParts
+                });
+                currentToolParts = [];
+            }
+        } else {
+            geminiMessages.push(mapOpenAIMessageToGeminiFormat(msg));
+        }
     }
+
     return geminiMessages;
 };
 
@@ -217,7 +238,7 @@ const thinkingBudgetMap: Record<OpenAI.ReasoningEffort, number> = {
 };
 
 const convertOpenAIFunctionToGemini = (fn: OpenAI.FunctionDeclaration): Gemini.FunctionDeclaration => {
-    const { parameters, ...rest } = fn;
+    const {parameters, ...rest} = fn;
 
     if (!parameters) {
         return fn;
@@ -231,4 +252,3 @@ const convertOpenAIFunctionToGemini = (fn: OpenAI.FunctionDeclaration): Gemini.F
         parameters: convertedParameters
     };
 };
-

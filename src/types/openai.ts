@@ -30,7 +30,7 @@ export type FunctionDeclaration = {
     parameters: object;
 };
 
-export type ToolChoice = "none" | "auto" | { type: "function"; function: { name: string } };
+export type ToolChoice = "none" | "auto" | {type: "function"; function: {name: string}};
 
 export type ToolCall = {
     index: number;
@@ -40,6 +40,8 @@ export type ToolCall = {
         name: string;
         arguments: string;
     };
+    /** Upstream reasoning signature that must be echoed back with this call. */
+    _thoughtSignature?: string;
 };
 
 export type ChatMessage = {
